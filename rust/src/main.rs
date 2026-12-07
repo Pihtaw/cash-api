@@ -236,20 +236,27 @@ fn bench(args: &[String]) {
         .map(|c| c.get())
         .unwrap_or(4);
 
-    let cache = Arc::new(Cache::new());
-    let t0 = Instant::now();
-    for id in 0..n {
-        apply(
-            &cache,
-            Message {
-                key: format!("p-{id}"),
-                value: Some(make_value(id, 1)),
-            },
-        );
+    let capacity = args.iter().any(|a| a == "--capacity");
+    let name = if capacity { "rust+cap" } else { "rust" };
+
+    let cache = Arc::new(if capacity { Cache::with_capacity(n) } else { Cache::new() });
+    let mut warmup = std::time::Duration::ZERO;
+    let mut batch: Vec<Message> = Vec::with_capacity(65_536);
+    for start in (0..n).step_by(65_536) {
+        batch.extend((start..(start + 65_536).min(n)).map(|id| Message {
+            key: format!("p-{id}"),
+            value: Some(make_value(id, 1)),
+        }));
+        let t0 = Instant::now();
+        for m in batch.drain(..) {
+            apply(&cache, m);
+        }
+        warmup += t0.elapsed();
     }
-    let warmup_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    drop(batch);
+    let warmup_ms = warmup.as_secs_f64() * 1000.0;
     let rss_warm = rss_mb();
-    println!("[rust] запуск {run}: прогрев {n} записей за {warmup_ms:.0} мс, RSS {rss_warm:.0} МБ");
+    println!("[{name}] запуск {run}: прогрев {n} записей за {warmup_ms:.0} мс, RSS {rss_warm:.0} МБ");
 
     run_step(&cache, n, 1, 1.0);
 
@@ -277,7 +284,7 @@ fn bench(args: &[String]) {
         );
         let rss = rss_mb();
         println!("  читателей {readers:>2}: {mops:.2} млн get/с | p50 {p50} | p95 {p95} | p99 {p99} | p99.9 {p999} | max {max} нс | RSS {rss:.0} МБ");
-        writeln!(csv, "rust,{run},{readers},{warmup_ms:.1},{rss_warm:.1},{mops:.4},{p50},{p95},{p99},{p999},{max},{rss:.1},0,0").unwrap();
+        writeln!(csv, "{name},{run},{readers},{warmup_ms:.1},{rss_warm:.1},{mops:.4},{p50},{p95},{p99},{p999},{max},{rss:.1},0,0").unwrap();
         if readers >= cores {
             break;
         }

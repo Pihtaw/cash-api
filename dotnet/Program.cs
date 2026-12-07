@@ -168,12 +168,25 @@ static class Bench
         var n = int.Parse(Arg("--n", "1000000"));
         var secs = double.Parse(Arg("--secs", "3"), inv);
         var cores = Environment.ProcessorCount;
-        var cache = Cache.New();
-        var sw = Stopwatch.StartNew();
-        for (var id = 0; id < n; id++) Cache.Apply(cache, new Message($"p-{id}", MakeValue(id, 1)));
-        var warmupMs = sw.Elapsed.TotalMilliseconds;
+        var capacity = args.Contains("--capacity");
+        var name = capacity ? "dotnet+cap" : "dotnet";
+
+        var cache = capacity
+            ? new ConcurrentDictionary<string, byte[]>(Environment.ProcessorCount, n, StringComparer.Ordinal)
+            : Cache.New();
+        var warmup = TimeSpan.Zero;
+        var batch = new List<Message>(65_536);
+        for (var start = 0; start < n; start += 65_536)
+        {
+            for (var id = start; id < Math.Min(start + 65_536, n); id++) batch.Add(new Message($"p-{id}", MakeValue(id, 1)));
+            var sw = Stopwatch.StartNew();
+            foreach (var m in batch) Cache.Apply(cache, m);
+            warmup += sw.Elapsed;
+            batch.Clear();
+        }
+        var warmupMs = warmup.TotalMilliseconds;
         var rssWarm = RssMb();
-        Console.WriteLine($"[dotnet] запуск {run}: прогрев {n} записей за {warmupMs:F0} мс, RSS {rssWarm:F0} МБ");
+        Console.WriteLine($"[{name}] запуск {run}: прогрев {n} записей за {warmupMs:F0} мс, RSS {rssWarm:F0} МБ");
 
         RunStep(cache, n, 1, 1.0);
 
@@ -193,7 +206,7 @@ static class Bench
             long p50 = Percentile(lat, 0.5), p95 = Percentile(lat, 0.95), p99 = Percentile(lat, 0.99), p999 = Percentile(lat, 0.999);
             var rss = RssMb();
             Console.WriteLine($"  читателей {readers,2}: {mops:F2} млн get/с | p50 {p50} | p95 {p95} | p99 {p99} | p99.9 {p999} | max {max} нс | RSS {rss:F0} МБ | GC: {gcCount} сборок, паузы {pauseMs:F1} мс");
-            csv.WriteLine(string.Join(",", "dotnet", run, readers, warmupMs.ToString("F1", inv), rssWarm.ToString("F1", inv),
+            csv.WriteLine(string.Join(",", name, run, readers, warmupMs.ToString("F1", inv), rssWarm.ToString("F1", inv),
                 mops.ToString("F4", inv), p50, p95, p99, p999, max, rss.ToString("F1", inv), gcCount, pauseMs.ToString("F1", inv)));
             if (readers >= cores) break;
         }
