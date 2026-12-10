@@ -1,13 +1,28 @@
-<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk.Web">
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net9.0</TargetFramework>
+    <!-- .NET 10 — текущий LTS (поддержка до ноября 2028). .NET 9 и 8 вне поддержки с 10.11.2026. -->
+    <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+
+    <!-- Оптимизации. Часть совпадает со значениями по умолчанию, но прописана явно,
+         чтобы было видно, с какими настройками сравниваем. -->
+    <Optimize>true</Optimize>
     <!-- Сборщик мусора для серверов: своя куча и свой поток GC на каждое ядро. -->
     <ServerGarbageCollection>true</ServerGarbageCollection>
-    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- Фоновая сборка старшего поколения, не останавливая потоки надолго. -->
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <!-- DATAS: GC сам подстраивает число куч под объём живых данных (меньше памяти).
+         1 — включён (по умолчанию в .NET 9+), 0 — классический Server GC.
+         Для проверки без пересборки: DOTNET_GCDynamicAdaptationMode=0 -->
+    <GarbageCollectionAdaptationMode>1</GarbageCollectionAdaptationMode>
+    <!-- Многоуровневая компиляция и Dynamic PGO: JIT пересобирает горячий код
+         по профилю реальной нагрузки. Аналог PGO в Rust, только автоматический. -->
+    <TieredCompilation>true</TieredCompilation>
+    <TieredPGO>true</TieredPGO>
   </PropertyGroup>
 
 </Project>

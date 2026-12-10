@@ -1,53 +1,32 @@
 #!/usr/bin/env python3
-"""Сравнение Rust и .NET: запускает замеры и строит графики.
-
-    pip install matplotlib
-    python3 analyze/analyze.py --run                          # собрать, прогнать оба языка 3 раза, нарисовать
-    python3 analyze/analyze.py --run --runs 5 --n 1000000     # побольше
-    python3 analyze/analyze.py                                # только перерисовать по готовым CSV
-    python3 analyze/analyze.py --experiments                  # эксперименты с кешем Rust (папка experiments/)
-    python3 analyze/analyze.py --experiments --runs 5 --n 3000000
-
-Rust и .NET запускаются по очереди (rust, dotnet, rust, dotnet, ...): если машина
-в какой-то момент была занята, это заденет оба языка поровну.
-
-Эксперименты (--experiments) — 7 вариантов кеша на Rust: что дают ключ u128, with_capacity,
-параллельный прогрев, арена, готовый HTTP-ответ. Результат:
-    experiments.csv     сырые данные, строка на вариант и запуск
-    experiments.md      таблица: среднее по запускам
-    experiments.png     прогрев, память и время get по вариантам
-
-В папке analyze/ появятся:
-    results.csv         сырые данные — строки, которые пишут обе программы
-    summary.md          таблица: среднее по запускам
-    warmup_memory.png   прогрев кеша и память
-    throughput.png      сколько get в секунду при разном числе читателей
-    latency.png         задержки p95, p99, p99.9
-    gc.png              паузы сборщика мусора .NET (у Rust его нет)
-"""
 
 import argparse
 import csv
+import json
+import os
+import re
 import subprocess
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from statistics import mean
 
 import matplotlib
 
-matplotlib.use("Agg")  # рисуем в файлы, окно не открываем
-import matplotlib.pyplot as plt  # noqa: E402
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 CSV = HERE / "results.csv"
 
-# Цвет закреплён за языком: синий — Rust, оранжевый — .NET. С предвыделением — насыщенный цвет
-# и сплошная линия, без него — светлый и пунктир. Маркеры разные, чтобы различать без цвета.
-#        impl          подпись              цвет       маркер  линия
-STYLE = {"rust":       ("Rust",            "#93bdf0", "o", "--"),
-         "rust+cap":   ("Rust + capacity", "#2a78d6", "o", "-"),
-         "dotnet":     (".NET",            "#f4ad8f", "s", "--"),
-         "dotnet+cap": (".NET + capacity", "#eb6834", "s", "-")}
+STYLE = {"rust":               ("Rust",                          "#93bdf0", "o", "--"),
+         "rust+cap":           ("Rust + capacity",               "#2a78d6", "o", "-"),
+         "dotnet":             (".NET (DATAS)",                  "#f4ad8f", "s", "--"),
+         "dotnet+cap":         (".NET (DATAS) + capacity",       "#eb6834", "s", "-"),
+         "dotnet-classic":     (".NET (классический GC)",        "#c9a7e6", "^", "--"),
+         "dotnet-classic+cap": (".NET (классический GC) + cap.", "#8a4fc4", "^", "-")}
 plt.rcParams.update({"axes.grid": True, "axes.axisbelow": True, "grid.color": "#e4e3df",
                      "axes.spines.top": False, "axes.spines.right": False, "legend.frameon": False})
 
@@ -56,21 +35,24 @@ plt.rcParams.update({"axes.grid": True, "axes.axisbelow": True, "grid.color": "#
 # Запуск замеров
 # -----------------------------------------------------------------------------
 
-def sh(cmd, cwd):
-    print("$", " ".join(map(str, cmd)), flush=True)
-    subprocess.run(list(map(str, cmd)), cwd=cwd, check=True)
+def sh(cmd, cwd, env=None):
+    print("$", " ".join(f"{k}={v}" for k, v in (env or {}).items()), *map(str, cmd), flush=True)
+    subprocess.run(list(map(str, cmd)), cwd=cwd, check=True, env={**os.environ, **(env or {})})
 
 
-def run_benchmarks(runs, n, secs):
+def run_benchmarks(runs, n, secs, classic=True):
     sh(["cargo", "build", "--release", "-q"], ROOT / "rust")
     sh(["dotnet", "build", "-c", "Release", "--nologo", "-v", "q"], ROOT / "dotnet")
     CSV.unlink(missing_ok=True)
     common = ["bench", "--out", CSV, "--n", n, "--secs", secs]
-    # В каждом запуске все четыре варианта по очереди: если машина была занята, заденет всех.
+    dotnet = ["dotnet", "run", "-c", "Release", "--no-build", "--"]
+    # В каждом запуске все варианты по очереди: если машина была занята, заденет всех.
     for r in range(1, runs + 1):
         for cap in ([], ["--capacity"]):
             sh(["cargo", "run", "--release", "-q", "--"] + common + ["--run", r] + cap, ROOT / "rust")
-            sh(["dotnet", "run", "-c", "Release", "--no-build", "--"] + common + ["--run", r] + cap, ROOT / "dotnet")
+            sh(dotnet + common + ["--run", r] + cap, ROOT / "dotnet")
+            if classic:  # тот же .NET, но классический Server GC: DATAS выключен
+                sh(dotnet + common + ["--run", r] + cap, ROOT / "dotnet", {"DOTNET_GCDynamicAdaptationMode": "0"})
 
 
 # -----------------------------------------------------------------------------
@@ -125,98 +107,201 @@ def bar_values(ax, labels, values, colors, unit):
                     xytext=(0, 4), textcoords="offset points", ha="center")
     ax.grid(axis="x", visible=False)
     ax.margins(y=0.2)
-
+    if len(labels) > 3:  # длинные подписи вариантов — наклоняем, чтобы не наезжали
+        ax.tick_params(axis="x", labelrotation=25)
+        for lab in ax.get_xticklabels():
+            lab.set_horizontalalignment("right")
 
 # -----------------------------------------------------------------------------
-# Эксперименты с кешем (experiments/)
+# HTTP: тот же кеш за настоящим сервером, нагрузка по сети через oha
 # -----------------------------------------------------------------------------
 
-EXP_CSV = HERE / "experiments.csv"
-BASELINE, ACCEPTED, REJECTED = "#52514e", "#2a78d6", "#b5b3ad"  # как сейчас / берём / отвергли
+HTTP_CSV = HERE / "http_results.csv"
+HTTP_COLS = ["impl", "run", "conns", "ready_ms", "rss_ready_mb", "rps", "p50_us", "p99_us", "p999_us",
+             "max_ms", "ok_share", "cpu_us_per_req", "rss_mb"]
+PORT = 18080
 
 
-def decision(variant, accepted):
-    if variant == "base":
-        return "как сейчас", BASELINE
-    return ("берём", ACCEPTED) if accepted else ("отвергли", REJECTED)
+def proc_cpu_seconds(pid):
+    """Сколько процессорного времени процесс уже съел (все потоки, включая GC)."""
+    with open(f"/proc/{pid}/stat") as f:
+        fields = f.read().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")  # utime + stime
 
 
-def spaced(n):
-    return f"{int(n):,}".replace(",", " ")
+def proc_rss_mb(pid):
+    with open(f"/proc/{pid}/status") as f:
+        for line in f:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 1024
 
 
-def run_experiments(runs, n):
-    sh(["cargo", "build", "--release", "-q"], ROOT / "experiments")
-    sh(["cargo", "run", "--release", "-q", "--", "--runs", runs, "--n", n, "--out", EXP_CSV], ROOT / "experiments")
+def wait_ready(started, proc, log, timeout=180):
+    """Ждём 200 на /health. Возвращаем мс от запуска процесса: старт рантайма + прогрев кеша.
+    Если процесс упал — сразу ошибка с его выводом, а не ожидание 3 минуты."""
+    while time.perf_counter() - started < timeout:
+        if proc.poll() is not None:
+            raise RuntimeError(f"сервер завершился с кодом {proc.returncode}, не дождавшись готовности.\n"
+                               f"Последние строки его вывода ({log}):\n{tail(log)}")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=1) as r:
+                if r.status == 200:
+                    return (time.perf_counter() - started) * 1000
+        except (urllib.error.URLError, ConnectionError, OSError):
+            pass  # ещё не слушает порт или отвечает 503
+        time.sleep(0.005)
+    raise RuntimeError(f"сервер не стал готов за {timeout} с. Последние строки его вывода ({log}):\n{tail(log)}")
 
 
-def plot_experiments():
-    with open(EXP_CSV, newline="", encoding="utf-8") as f:
-        rows = list(csv.DictReader(f))
-    order = list(dict.fromkeys(r["variant"] for r in rows))  # порядок как в файле
-    info = {r["variant"]: (r["what"], r["accepted"] == "true") for r in rows}
+def tail(path, lines=20):
+    try:
+        return "\n".join(Path(path).read_text(errors="replace").splitlines()[-lines:]) or "(пусто)"
+    except OSError:
+        return "(лога нет)"
 
-    def stats(col):
-        out = {}
-        for v in order:
-            xs = [float(r[col]) for r in rows if r["variant"] == v]
-            out[v] = (mean(xs), min(xs), max(xs))
-        return out
 
-    panels = [("warmup_ms", "Прогрев, мс (меньше — лучше)"),
-              ("cache_mb", "Память кеша, МБ (меньше — лучше)"),
-              ("get_buf_ns", "Один get, нс (меньше — лучше)")]
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4.6), sharey=True)
-    y = list(range(len(order)))[::-1]  # первый вариант сверху
-    colors = [decision(v, info[v][1])[1] for v in order]
-    for ax, (col, title) in zip(axes, panels):
-        s = stats(col)
-        means = [s[v][0] for v in order]
-        err = [[s[v][0] - s[v][1] for v in order], [s[v][2] - s[v][0] for v in order]]
-        ax.barh(y, means, color=colors, height=0.6, xerr=err, ecolor="#0b0b0b", capsize=3)
-        for yi, v in zip(y, order):  # подпись правее уса, чтобы не налезала
-            ax.annotate(f"{s[v][0]:.0f}", (s[v][2], yi), xytext=(6, 0), textcoords="offset points",
-                        va="center", fontsize=9)
+def dotnet_dll():
+    """Путь к сборке ровно под TargetFramework из .csproj.
+    Раньше брали первую попавшуюся net*/ — и если в bin/Release осталась старая net9.0,
+    запускалась она: без команды serve и без нужного рантайма."""
+    tfm = re.search(r"<TargetFramework>\s*(\S+?)\s*</TargetFramework>",
+                    (ROOT / "dotnet" / "CacheDotnet.csproj").read_text()).group(1)
+    dll = ROOT / "dotnet" / "bin" / "Release" / tfm / "CacheDotnet.dll"
+    if not dll.exists():
+        raise RuntimeError(f"нет {dll} — dotnet build не собрал проект?")
+    return dll
+
+
+def oha(conns, secs, cpus):
+    url = f"http://127.0.0.1:{PORT}/pizzerias/p-[1-9][0-9]{{0,5}}"  # случайный id от 1 до 999999
+    out = subprocess.run(["taskset", "-c", cpus, "oha", "-z", f"{secs}s", "-c", str(conns), "--no-tui",
+                          "--output-format", "json", "--rand-regex-url", url],
+                         check=True, capture_output=True, text=True).stdout
+    return json.loads(out)
+
+
+def run_http(runs, n, secs, conns_list, classic):
+    sh(["cargo", "build", "--release", "-q"], ROOT / "rust")
+    sh(["dotnet", "build", "-c", "Release", "--nologo", "-v", "q"], ROOT / "dotnet")
+    rust_bin = ROOT / "rust" / "target" / "release" / "cache-rust"
+    dll = dotnet_dll()
+    print(f".NET сборка: {dll.relative_to(ROOT)}")
+    logs = ROOT / "analyze" / "logs"
+    logs.mkdir(exist_ok=True)
+    # Сервер и нагрузка на разных ядрах, чтобы oha не отнимал процессор у сервера.
+    cpus = os.cpu_count()
+    half = max(1, cpus // 2)
+    server_cpus, load_cpus = f"0-{half - 1}", (f"{half}-{cpus - 1}" if cpus > 1 else "0")
+    print(f"ядра сервера: {server_cpus}, ядра нагрузки: {load_cpus}")
+    variants = [("rust", [rust_bin, "serve"], {}), ("dotnet", ["dotnet", dll, "serve"], {})]
+    if classic:
+        variants.append(("dotnet-classic", ["dotnet", dll, "serve"], {"DOTNET_GCDynamicAdaptationMode": "0"}))
+
+    with open(HTTP_CSV, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(HTTP_COLS)
+        for r in range(1, runs + 1):
+            for name, cmd, env in variants:
+                log = logs / f"{name}-{r}.log"  # вывод сервера: stdout и stderr
+                started = time.perf_counter()
+                with open(log, "w") as log_f:
+                    proc = subprocess.Popen(["taskset", "-c", server_cpus] + list(map(str, cmd)) +
+                                            ["--n", str(n), "--port", str(PORT)],
+                                            env={**os.environ, **env}, stdout=log_f, stderr=subprocess.STDOUT)
+                try:
+                    ready_ms = wait_ready(started, proc, log)
+                    rss_ready = proc_rss_mb(proc.pid)
+                    oha(max(conns_list), 2, load_cpus)  # разогрев 2 с, не считаем (JIT, пулы соединений)
+                    for c in conns_list:
+                        cpu0 = proc_cpu_seconds(proc.pid)
+                        res = oha(c, secs, load_cpus)
+                        cpu = proc_cpu_seconds(proc.pid) - cpu0
+                        s, p = res["summary"], res["latencyPercentiles"]
+                        total = sum(res["statusCodeDistribution"].values())
+                        ok = res["statusCodeDistribution"].get("200", 0)
+                        row = [name, r, c, f"{ready_ms:.0f}", f"{rss_ready:.0f}", f"{s['requestsPerSec']:.0f}",
+                               f"{p['p50'] * 1e6:.0f}", f"{p['p99'] * 1e6:.0f}", f"{p['p99.9'] * 1e6:.0f}",
+                               f"{s['slowest'] * 1e3:.2f}", f"{ok / max(total, 1):.4f}",
+                               f"{cpu / max(total, 1) * 1e6:.2f}", f"{proc_rss_mb(proc.pid):.0f}"]
+                        w.writerow(row)
+                        f.flush()
+                        print(f"[{name}] запуск {r}, {c:4} соединений: {s['requestsPerSec']:9.0f} RPS | "
+                              f"p50 {p['p50'] * 1e6:6.0f} мкс | p99 {p['p99'] * 1e6:6.0f} мкс | "
+                              f"max {s['slowest'] * 1e3:7.1f} мс | CPU {cpu / max(total, 1) * 1e6:5.1f} мкс/запрос | "
+                              f"RSS {proc_rss_mb(proc.pid):5.0f} МБ | готов за {ready_ms:.0f} мс", flush=True)
+                finally:
+                    proc.terminate()
+                    proc.wait()
+
+
+def plot_http():
+    with open(HTTP_CSV, newline="", encoding="utf-8") as f:
+        rows = [{k: (v if k == "impl" else float(v)) for k, v in r.items()} for r in csv.DictReader(f)]
+    for r in rows:
+        r["impl"] += "+cap"          # сервис всегда предвыделяет таблицу: те же цвета, что у +capacity
+        r["threads"] = r["conns"]    # чтобы работали общие avg() и lines()
+    impls = [i for i in STYLE if any(r["impl"] == i for r in rows)]
+    conns = sorted({r["conns"] for r in rows})
+    short = {"rust+cap": "Rust", "dotnet+cap": ".NET DATAS", "dotnet-classic+cap": ".NET классич. GC"}
+    names = [short[i] for i in impls]
+    colors = [STYLE[i][1] for i in impls]
+
+    fig, axes = plt.subplots(2, 3, figsize=(17, 9))
+    for ax, (col, title, scale) in zip(axes[0], [("rps", "Тыс. запросов в секунду (больше — лучше)", 1000),
+                                                 ("p99_us", "Задержка p99, мкс (меньше — лучше)", 1),
+                                                 ("cpu_us_per_req", "CPU на запрос, мкс (меньше — лучше)", 1)]):
+        lines(ax, rows, impls, conns, col, scale)
+        for ln, i in zip(ax.get_lines(), impls):
+            ln.set_label(short[i])
+        ax.set_xlabel("одновременных соединений")
         ax.set_title(title, loc="left")
-        ax.grid(axis="y", visible=False)
-        ax.margins(x=0.2)
-    axes[0].set_yticks(y, [f"{v}: {info[v][0]}" for v in order])
-    n, runs = rows[0]["n"], max(int(r["run"]) for r in rows)
-    fig.suptitle(f"Варианты кеша на Rust: {spaced(n)} записей, запусков: {runs}, ядер: {rows[0]['cores']}. "
-                 "Тёмный — как сейчас, синие — берём, серые — отвергли. Усы — разброс по запускам.",
+    axes[0][0].legend()
+    bar_values(axes[1][0], names, [avg(rows, i, "ready_ms") for i in impls], colors, "мс")
+    axes[1][0].set_title("От запуска процесса до готовности, мс", loc="left")
+    bar_values(axes[1][1], names, [avg(rows, i, "rss_ready_mb") for i in impls], colors, "МБ")
+    axes[1][1].set_title("Память сразу после прогрева, МБ", loc="left")
+    top = max(conns)
+    bar_values(axes[1][2], names, [avg(rows, i, "rss_mb", top) for i in impls], colors, "МБ")
+    axes[1][2].set_title(f"Память под нагрузкой ({int(top)} соединений), МБ", loc="left")
+    runs = len({r["run"] for r in rows})
+    fig.suptitle(f"HTTP-сервис: oha → сервер, 1 млн записей в кеше, ~1000 обновлений/с, среднее по запускам ({runs})",
                  x=0.01, ha="left", fontsize=10, color="#52514e")
     fig.tight_layout()
-    fig.savefig(HERE / "experiments.png", dpi=130)
+    fig.savefig(HERE / "http.png", dpi=130)
 
-    cols = ["warmup_ms", "cache_mb", "get_copy_ns", "get_buf_ns", "http_ns", "mops"]
-    s = {c: stats(c) for c in cols}
-    md = [f"# Эксперименты с кешем на Rust\n",
-          f"{spaced(n)} записей, среднее по запускам ({runs}), ядер: {rows[0]['cores']}.\n",
-          "| Вариант | Что добавлено | Решение | Прогрев, мс | Память, МБ | get с копией, нс | get в буфер, нс | HTTP-ответ, нс | млн get/с |",
-          "|---|---|---|---|---|---|---|---|---|"]
-    for v in order:
-        what, ok = info[v]
-        m = [s[c][v][0] for c in cols]
-        md.append(f"| {v} | {what} | {decision(v, ok)[0]} | {m[0]:.0f} | {m[1]:.0f} | {m[2]:.0f} | {m[3]:.0f} | {m[4]:.0f} | {m[5]:.2f} |")
-    (HERE / "experiments.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    md = ["# HTTP-сервис: Rust (axum) vs .NET (Kestrel)\n", f"Среднее по запускам ({runs}).\n",
+          "| | " + " | ".join(names) + " |", "|---|" + "---|" * len(impls),
+          "| Готов после запуска, мс | " + " | ".join(f"{avg(rows, i, 'ready_ms'):.0f}" for i in impls) + " |",
+          "| Память после прогрева, МБ | " + " | ".join(f"{avg(rows, i, 'rss_ready_mb'):.0f}" for i in impls) + " |", "",
+          "| Соединений | Вариант | RPS | p50, мкс | p99, мкс | p99.9, мкс | max, мс | CPU, мкс/запрос | RSS, МБ | доля 200 |",
+          "|---|---|---|---|---|---|---|---|---|---|"]
+    for c in conns:
+        for i in impls:
+            v = [avg(rows, i, k, c) for k in ["rps", "p50_us", "p99_us", "p999_us", "max_ms", "cpu_us_per_req", "rss_mb", "ok_share"]]
+            md.append(f"| {int(c)} | {short[i]} | {v[0]:.0f} | {v[1]:.0f} | {v[2]:.0f} | {v[3]:.0f} | {v[4]:.1f} | {v[5]:.1f} | {v[6]:.0f} | {v[7]:.3f} |")
+    (HERE / "http_summary.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     print("\n".join(md))
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--run", action="store_true", help="сначала прогнать замеры Rust и .NET")
-    p.add_argument("--experiments", action="store_true", help="прогнать эксперименты с кешем Rust")
-    p.add_argument("--runs", type=int, default=None, help="запусков (замеры: 3, эксперименты: 5)")
+    p.add_argument("--runs", type=int, default=None, help="запусков, по умолчанию 3")
     p.add_argument("--n", type=int, default=1_000_000, help="записей в кеше")
     p.add_argument("--secs", type=float, default=3, help="секунд на каждую ступень")
+    p.add_argument("--no-classic", action="store_true", help="не гонять .NET с классическим GC")
+    p.add_argument("--http", action="store_true", help="HTTP-замер: сервисы под нагрузкой oha")
+    p.add_argument("--conns", default="16,64,256", help="соединений для --http, через запятую")
     a = p.parse_args()
-    if a.experiments:
-        run_experiments(a.runs or 5, a.n)
     if a.run:
-        run_benchmarks(a.runs or 3, a.n, a.secs)
+        run_benchmarks(a.runs or 3, a.n, a.secs, classic=not a.no_classic)
+    if a.http:
+        run_http(a.runs or 3, a.n, int(a.secs) if a.secs >= 1 else 1,
+                 [int(c) for c in a.conns.split(",")], classic=not a.no_classic)
 
-    if EXP_CSV.exists():
-        plot_experiments()
+    if HTTP_CSV.exists():
+        plot_http()
+
     if CSV.exists():
         plot_compare()
 
@@ -231,8 +316,10 @@ def plot_prealloc(rows):
         xs = list(vals.values())
         return mean(xs), min(xs), max(xs)
 
-    langs = [("Rust", "rust"), (".NET", "dotnet")]
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
+    present = {r["impl"] for r in rows}
+    langs = [(l, c) for l, c in [("Rust", "rust"), (".NET (DATAS)", "dotnet"), (".NET (классич. GC)", "dotnet-classic")]
+             if {c, c + "+cap"} <= present]
+    fig, axes = plt.subplots(1, 2, figsize=(14, 4.8))
     for ax, (col, title, unit) in zip(axes, [("warmup_ms", "Прогрев кеша, мс (меньше — лучше)", "мс"),
                                             ("rss_after_warmup_mb", "Память после прогрева, МБ (меньше — лучше)", "МБ")]):
         for k, suffix in enumerate(["", "+cap"]):
@@ -269,11 +356,11 @@ def plot_compare():
     names = [STYLE[i][0] for i in impls]
     colors = [STYLE[i][1] for i in impls]
 
-    if len(impls) == 4:
+    if {"rust", "rust+cap", "dotnet", "dotnet+cap"} <= set(impls):
         plot_prealloc(rows)
 
     # Прогрев и память
-    fig, ax = plt.subplots(1, 3, figsize=(16, 4))
+    fig, ax = plt.subplots(1, 3, figsize=(17, 5))
     bar_values(ax[0], names, [avg(rows, i, "warmup_ms") for i in impls], colors, "мс")
     ax[0].set_title("Прогрев кеша, мс (меньше — лучше)", loc="left")
     bar_values(ax[1], names, [avg(rows, i, "rss_after_warmup_mb") for i in impls], colors, "МБ")

@@ -7,6 +7,7 @@ switch (args.FirstOrDefault())
 {
     case "test": return Checks.Run();
     case "bench": Bench.Run(args.Skip(1).ToArray()); return 0;
+    case "serve": Server.Run(args.Skip(1).ToArray()); return 0;
     default: Cache.Demo(); return 0;
 }
 record Message(string Key, byte[]? Value)
@@ -92,14 +93,55 @@ static class Cache
 }
 
 // дополнительно считаем сборки мусора и паузы GC
+// HTTP-сервис: тот же кеш за Kestrel (ASP.NET Core Minimal API).
+//   GET /health          — 200, когда кеш прогрет, иначе 503
+//   GET /pizzerias/{id}  — 200 + JSON, 404 если нет, 503 пока прогрев
+// Kafka имитирует отдельный поток: сначала прогрев N записей, потом ~1000 обновлений в секунду.
+static class Server
+{
+    public static void Run(string[] args)
+    {
+        string Arg(string name, string def) { var i = Array.IndexOf(args, name); return i >= 0 && i + 1 < args.Length ? args[i + 1] : def; }
+        var n = int.Parse(Arg("--n", "1000000"));
+        var port = int.Parse(Arg("--port", "8080"));
+        var cache = new ConcurrentDictionary<string, byte[]>(Environment.ProcessorCount, n, StringComparer.Ordinal);
+        var ready = new ReadyFlag();
+
+        new Thread(() =>
+        {
+            for (var id = 0; id < n; id++) Cache.Apply(cache, new Message($"p-{id}", Bench.MakeValue(id, 1)));
+            ready.Set();
+            ulong rnd = 0x9E3779B97F4A7C15, version = 2;
+            while (true)
+            {
+                Thread.Sleep(1);
+                var id = (long)(Bench.NextRandom(ref rnd) % (ulong)n);
+                Cache.Apply(cache, new Message($"p-{id}", Bench.MakeValue(id, version++)));
+            }
+        }) { IsBackground = true }.Start();
+
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
+        var app = builder.Build();
+        app.MapGet("/health", () => ready.IsSet ? Results.Ok() : Results.StatusCode(503));
+        // byte[] отдаётся как есть, без копии: живое значение держит GC.
+        app.MapGet("/pizzerias/{id}", (string id) =>
+            !ready.IsSet ? Results.Text("cache is warming up", statusCode: 503)
+            : cache.TryGetValue(id, out var v) ? Results.Bytes(v, "application/json")
+            : Results.NotFound());
+        app.Run();
+    }
+}
+
 static class Bench
 {
-    static byte[] MakeValue(long id, ulong version) => Encoding.UTF8.GetBytes(
+    public static byte[] MakeValue(long id, ulong version) => Encoding.UTF8.GetBytes(
         $$"""{"id":"p-{{id}}","name":"Пиццерия номер {{id}}","city":"Сыктывкар","address":"ул. Ленина, {{id}}","open":true,"version":{{version}}}""");
 
     static double RssMb() => Environment.WorkingSet / 1048576.0;
 
-    static ulong NextRandom(ref ulong s)
+    public static ulong NextRandom(ref ulong s)
     {
         s ^= s << 13;
         s ^= s >> 7;
@@ -169,7 +211,8 @@ static class Bench
         var secs = double.Parse(Arg("--secs", "3"), inv);
         var cores = Environment.ProcessorCount;
         var capacity = args.Contains("--capacity");
-        var name = capacity ? "dotnet+cap" : "dotnet";
+        var classicGc = Environment.GetEnvironmentVariable("DOTNET_GCDynamicAdaptationMode") == "0";
+        var name = (classicGc ? "dotnet-classic" : "dotnet") + (capacity ? "+cap" : "");
 
         var cache = capacity
             ? new ConcurrentDictionary<string, byte[]>(Environment.ProcessorCount, n, StringComparer.Ordinal)

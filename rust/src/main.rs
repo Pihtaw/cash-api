@@ -6,6 +6,12 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use axum::extract::{Path, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing;
+use axum::Router;
+use bytes::Bytes;
 use scc::hash_index::Entry;
 use scc::HashIndex;
 
@@ -292,12 +298,71 @@ fn bench(args: &[String]) {
     }
 }
 
+// HTTP-сервис: тот же кеш, но за настоящим сервером (axum на tokio).
+//   GET /health          — 200, когда кеш прогрет, иначе 503
+//   GET /pizzerias/{id}  — 200 + JSON, 404 если нет, 503 пока прогрев
+// Kafka имитирует отдельный поток: сначала прогрев N записей, потом ~1000 обновлений в секунду.
+#[derive(Clone)]
+struct AppState {
+    cache: Arc<Cache>,
+    ready: Arc<AtomicBool>,
+}
+
+async fn health(State(st): State<AppState>) -> StatusCode {
+    if st.ready.load(Ordering::Acquire) { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }
+}
+
+async fn get_pizzeria(State(st): State<AppState>, Path(id): Path<String>) -> Response {
+    if !st.ready.load(Ordering::Acquire) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "cache is warming up").into_response();
+    }
+    // Ответ должен владеть байтами (отправка идёт после await), поэтому одна копия.
+    // .NET отдаёт byte[] без копии — тут Rust в чуть худших условиях.
+    match st.cache.peek_with(id.as_str(), |_, v| Bytes::copy_from_slice(v)) {
+        Some(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn serve(args: &[String]) {
+    let arg = |name: &str, default: &str| -> String {
+        args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned().unwrap_or(default.into())
+    };
+    let n: usize = arg("--n", "1000000").parse().unwrap();
+    let port: u16 = arg("--port", "8080").parse().unwrap();
+    let st = AppState { cache: Arc::new(Cache::with_capacity(n)), ready: Arc::new(AtomicBool::new(false)) };
+
+    let (cache, ready) = (st.cache.clone(), st.ready.clone());
+    thread::spawn(move || {
+        for id in 0..n {
+            apply(&cache, Message { key: format!("p-{id}"), value: Some(make_value(id, 1)) });
+        }
+        ready.store(true, Ordering::Release);
+        let (mut rnd, mut version) = (0x9E37_79B9_7F4A_7C15u64, 2u64);
+        loop {
+            thread::sleep(Duration::from_millis(1));
+            let id = (next_random(&mut rnd) % n as u64) as usize;
+            apply(&cache, Message { key: format!("p-{id}"), value: Some(make_value(id, version)) });
+            version += 1;
+        }
+    });
+
+    let app = Router::new()
+        .route("/health", routing::get(health))
+        .route("/pizzerias/{id}", routing::get(get_pizzeria))
+        .with_state(st);
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        axum::serve(listener, app).await.unwrap();
+    });
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("bench") {
-        bench(&args[1..]);
-    } else {
-        demo();
+    match args.first().map(String::as_str) {
+        Some("bench") => bench(&args[1..]),
+        Some("serve") => serve(&args[1..]),
+        _ => demo(),
     }
 }
 
