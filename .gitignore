@@ -1,6 +1,7 @@
 /rust/target
 /dotnet/bin
 /dotnet/obj
+/analyze/logs
 
 # Added by cargo
 #
